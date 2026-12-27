@@ -268,12 +268,12 @@ def main():
     parser.add_argument("--grad_ckpt", type=int, default=1)
 
     parser.add_argument("--steps", type=int, default=20000)
-    parser.add_argument("--lr", type=float, default=4.0e-5, help="Generator peak LR (4e-5 stable for Stage 1 r=128 DiT LoRA; 2e-5 for Stage 2 GAN)")
+    parser.add_argument("--lr", type=float, default=5.0e-5, help="Generator peak LR (5e-5 stable for Stage 1 r=128 DiT LoRA; 2e-5 for Stage 2 GAN)")
     parser.add_argument("--lr_d", type=float, default=1.0e-4)
-    parser.add_argument("--lr_warmup_steps", type=int, default=400)
-    parser.add_argument("--grad_clip_mode", type=str, default="global", choices=["global", "per_module"], help="global protects pretrained Sana/VAE during cond warmup")
+    parser.add_argument("--lr_warmup_steps", type=int, default=300)
+    parser.add_argument("--grad_clip_mode", type=str, default="global", choices=["global", "per_module"], help="global protects pretrained Sana/VAE during warmup")
     parser.add_argument("--grad_clip_norm", type=float, default=1.0, help="Gradient clipping norm")
-    parser.add_argument("--skip_grad_norm", type=float, default=1.0e5, help="After LR warmup, skip isolated finite gradient spikes above this threshold (<=0 disables)")
+    parser.add_argument("--skip_grad_norm", type=float, default=1.0e6, help="After LR warmup, skip isolated finite gradient spikes above this threshold (<=0 disables)")
     parser.add_argument("--lrd", type=float, default=2.5, help="Rate-distortion Lagrange multiplier on BPP")
 
     # Stage 2 Surgical GAN & Encoder-Lock Controls
@@ -293,8 +293,8 @@ def main():
     parser.add_argument("--ode_probs", type=float, nargs=3, default=[0.85, 0.15, 0.0], help="Sampling probs for ODE steps (1, 2, 4)")
     parser.add_argument("--ema_decay", type=float, default=0.999)
 
-    parser.add_argument("--log_every", type=int, default=100)
-    parser.add_argument("--save_every", type=int, default=1000)
+    parser.add_argument("--log_every", type=int, default=50)
+    parser.add_argument("--save_every", type=int, default=500)
     parser.add_argument("--eval_every", type=int, default=2000)
     parser.add_argument("--val_max_images", type=int, default=24, help="Cap val images per periodic eval for speed")
     parser.add_argument("--resume", type=str, default="auto")

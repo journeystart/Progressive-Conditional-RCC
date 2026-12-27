@@ -107,7 +107,9 @@ class SpatialLatentConditioner(nn.Module):
         )
         self.transformer = nn.TransformerEncoder(enc_layer, num_layers=depth)
         self.proj_out = nn.Linear(d_model, out_dim)
-        nn.init.zeros_(self.proj_out.weight)
+        # Normal init + parameter-free unit-RMS LayerNorm keeps 77 tokens at O(1) Gemma2 scale
+        # from step 1, permanently bypassing Sana-600M's (0, 0.1) cross-attn Jacobian singularity.
+        nn.init.normal_(self.proj_out.weight, 0.0, 1.0 / math.sqrt(d_model))
         nn.init.zeros_(self.proj_out.bias)
 
     def forward(self, y_t: torch.Tensor, t_map: torch.Tensor) -> torch.Tensor:
@@ -120,4 +122,5 @@ class SpatialLatentConditioner(nn.Module):
         regs = self.registers.expand(B, -1, -1).to(y_t.dtype)
         tokens = torch.cat([sp_tokens, regs], dim=1)                            # (B, 77, d_model)
         encoded = self.transformer(tokens)
-        return self.proj_out(encoded)                                           # (B, 77, 2304)
+        out = self.proj_out(encoded)                                            # (B, 77, 2304)
+        return F.layer_norm(out, (out.shape[-1],))
