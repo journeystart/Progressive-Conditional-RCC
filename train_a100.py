@@ -251,7 +251,7 @@ def main():
     parser.add_argument("--r_cap", type=float, default=5.5, help="PRC2 causal KL chunk capacity cap (bits)")
     parser.add_argument("--margin", type=float, default=5.5, help="PRC2 ORC safety margin (bits)")
     parser.add_argument("--max_bits", type=int, default=11, help="PRC2 max candidate pool bit-width (2^11=2048)")
-    parser.add_argument("--real_orc_mix_prob", type=float, default=0.15, help="Prob of real PRC2 STE step during training")
+    parser.add_argument("--real_orc_mix_prob", type=float, default=0.0, help="Prob of real PRC2 STE step during training (0.0 for fast clean Stage-1; 0.15 for late fine-tune)")
     parser.add_argument("--prewarm_entropy_steps", type=int, default=2000, help="Fast Stage-0 entropy pre-warm steps on fresh start (~20s on A100)")
 
     parser.add_argument("--patch_size", type=int, default=512)
@@ -268,9 +268,12 @@ def main():
     parser.add_argument("--grad_ckpt", type=int, default=1)
 
     parser.add_argument("--steps", type=int, default=20000)
-    parser.add_argument("--lr", type=float, default=1.0e-4, help="Generator peak LR (use 2e-5 for Stage 2 GAN)")
+    parser.add_argument("--lr", type=float, default=4.0e-5, help="Generator peak LR (4e-5 stable for Stage 1 r=128 DiT LoRA; 2e-5 for Stage 2 GAN)")
     parser.add_argument("--lr_d", type=float, default=1.0e-4)
-    parser.add_argument("--lr_warmup_steps", type=int, default=200)
+    parser.add_argument("--lr_warmup_steps", type=int, default=400)
+    parser.add_argument("--grad_clip_mode", type=str, default="global", choices=["global", "per_module"], help="global protects pretrained Sana/VAE during cond warmup")
+    parser.add_argument("--grad_clip_norm", type=float, default=1.0, help="Gradient clipping norm")
+    parser.add_argument("--skip_grad_norm", type=float, default=1.0e5, help="After LR warmup, skip isolated finite gradient spikes above this threshold (<=0 disables)")
     parser.add_argument("--lrd", type=float, default=2.5, help="Rate-distortion Lagrange multiplier on BPP")
 
     # Stage 2 Surgical GAN & Encoder-Lock Controls
@@ -287,7 +290,7 @@ def main():
     parser.add_argument("--dists_weight", type=float, default=-1.0)
     parser.add_argument("--lat_mse_weight", type=float, default=-1.0)
 
-    parser.add_argument("--ode_probs", type=float, nargs=3, default=[0.70, 0.15, 0.15], help="Sampling probs for ODE steps (1, 2, 4)")
+    parser.add_argument("--ode_probs", type=float, nargs=3, default=[0.85, 0.15, 0.0], help="Sampling probs for ODE steps (1, 2, 4)")
     parser.add_argument("--ema_decay", type=float, default=0.999)
 
     parser.add_argument("--log_every", type=int, default=100)
@@ -464,6 +467,7 @@ def main():
     total_active_g_steps = max(1, args.steps - eff_d_warmup)
     p1, p2, p4 = args.ode_probs
     skipped_steps = 0
+    consec_spike_skips = 0
 
     for step in range(start_step + 1, args.steps + 1):
         in_d_warmup = bool(args.use_gan) and (step <= eff_d_warmup)
@@ -524,23 +528,41 @@ def main():
                 buf["lat"].append(float(lat_mse.item())); buf["adv_w"].append(stats["adv_w"])
 
         if not in_d_warmup:
-            # Per-module balanced gradient clipping (prevents Sana 28-layer cross-attn cond spike from squashing vae/codec!)
             all_finite = True
-            max_mod_gn = 0.0
-            for _, mparams in mod_buckets.items():
-                gm = float(torch.nn.utils.clip_grad_norm_(mparams, 2.0, error_if_nonfinite=False).item())
-                if not math.isfinite(gm):
+            if args.grad_clip_mode == "global":
+                raw_gn = float(torch.nn.utils.clip_grad_norm_(main_params, args.grad_clip_norm, error_if_nonfinite=False).item())
+                if not math.isfinite(raw_gn):
                     all_finite = False
-                else:
-                    max_mod_gn = max(max_mod_gn, gm)
-            if all_finite:
+                eff_gn = raw_gn
+            else:
+                eff_gn = 0.0
+                for _, mparams in mod_buckets.items():
+                    gm = float(torch.nn.utils.clip_grad_norm_(mparams, args.grad_clip_norm, error_if_nonfinite=False).item())
+                    if not math.isfinite(gm):
+                        all_finite = False
+                    else:
+                        eff_gn = max(eff_gn, gm)
+
+            is_post_warmup_spike = (
+                all_finite
+                and args.skip_grad_norm > 0.0
+                and (step - eff_d_warmup) > args.lr_warmup_steps
+                and eff_gn > args.skip_grad_norm
+                and consec_spike_skips < 5
+            )
+            if all_finite and not is_post_warmup_spike:
                 opt_g.step()
                 ema.update(model)
-                buf["gn"].append(max_mod_gn)
+                buf["gn"].append(eff_gn)
+                consec_spike_skips = 0
             else:
                 skipped_steps += 1
+                if is_post_warmup_spike:
+                    consec_spike_skips += 1
+                    print(f"  [SpikeGuard] step {step} skipped huge finite grad gn={eff_gn:.1f} > {args.skip_grad_norm:.0f} (total skipped={skipped_steps})", flush=True)
+                else:
+                    print(f"  [Warn] step {step} skipped due to non-finite gradient (total skipped={skipped_steps})", flush=True)
                 opt_g.zero_grad(set_to_none=True)
-                print(f"  [Warn] step {step} skipped due to non-finite gradient (total skipped={skipped_steps})", flush=True)
 
             if opt_aux is not None and not model.encoder_frozen:
                 opt_aux.zero_grad(set_to_none=True)
